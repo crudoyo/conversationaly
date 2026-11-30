@@ -93,13 +93,22 @@ impl RecordingManager {
         // Set up transcription channel
         let (transcription_sender, transcription_receiver) = mpsc::unbounded_channel::<AudioChunk>();
 
+        // Queue early callbacks before opening the streams. Create the recording
+        // folder only after the selected sources have initialized successfully.
+        let (audio_sender, audio_receiver) = mpsc::unbounded_channel::<AudioChunk>();
+        self.state.set_audio_sender(audio_sender.clone());
+        self.state.start_recording()?;
+        let streams_started = Instant::now();
+        if let Err(error) = self.stream_manager.start_streams(microphone_device.clone(), system_device.clone()).await {
+            self.cleanup_without_save().await;
+            return Err(error);
+        }
+        self.start_timings.streams_ms = streams_started.elapsed().as_millis();
+
         // CRITICAL FIX: Create recording sender for pre-mixed audio from pipeline
         // Pipeline will mix mic + system audio professionally and send to this channel
         // Pass auto_save to control whether audio checkpoints are created
         let recording_sender = self.recording_saver.start_accumulation(auto_save);
-
-        // Start recording state first
-        self.state.start_recording()?;
 
         // Get device information for adaptive mixing
         // The pipeline uses device kind (Bluetooth vs Wired) to apply adaptive buffering:
@@ -130,7 +139,7 @@ impl RecordingManager {
         // 3) Apply VAD and send speech segments to transcription
         let pipeline_started = Instant::now();
         self.pipeline_manager.start(
-            self.state.clone(),
+            (audio_sender, audio_receiver),
             transcription_sender,
             0, // Ignored - using dynamic sizing internally
             48000, // 48kHz sample rate
@@ -141,19 +150,6 @@ impl RecordingManager {
             sys_kind,
         )?;
         self.start_timings.pipeline_ms = pipeline_started.elapsed().as_millis();
-
-        // There used to be a 50ms sleep here, "to give the pipeline a moment to
-        // fully initialize". It never gave it anything: `pipeline_manager.start`
-        // creates the channel and calls `state.set_audio_sender` synchronously,
-        // before it returns, so the "Audio pipeline not ready" branch the sleep
-        // was guarding against is unreachable by the time we get here. It was
-        // 50ms of the meeting, every meeting.
-
-        // Start audio streams - they send RAW unmixed chunks to pipeline for mixing
-        // Pipeline handles mixing and distribution to both recording and transcription
-        let streams_started = Instant::now();
-        self.stream_manager.start_streams(microphone_device.clone(), system_device.clone()).await?;
-        self.start_timings.streams_ms = streams_started.elapsed().as_millis();
 
         // Start device monitoring to detect disconnects
         if let Some(ref mut monitor) = self.device_monitor {

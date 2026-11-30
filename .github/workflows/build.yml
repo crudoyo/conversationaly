@@ -43,6 +43,10 @@ on:
         required: false
         type: boolean
         default: false
+      test-windows-audio:
+        required: false
+        type: boolean
+        default: false
 
 jobs:
   build:
@@ -626,6 +630,11 @@ jobs:
         if: contains(inputs.platform, 'windows')
         shell: pwsh
         run: ./scripts/assert-no-avx512.ps1
+
+      - name: Test audio pipeline on Windows
+        if: inputs.test-windows-audio
+        shell: pwsh
+        run: cargo test --locked --release -p conversationaly --lib --features vulkan audio::
 
       - name: Upload artifacts (macOS)
         if: inputs.upload-artifacts && contains(inputs.platform, 'macos')

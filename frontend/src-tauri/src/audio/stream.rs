@@ -1,5 +1,5 @@
-use std::sync::Arc;
-use anyhow::Result;
+use std::sync::{Arc, OnceLock};
+use anyhow::{Context, Result};
 use cpal::traits::{DeviceTrait, StreamTrait};
 use cpal::{Device, Stream, SupportedStreamConfig};
 use log::{error, info, warn};
@@ -107,13 +107,87 @@ impl AudioStream {
     ) -> Result<Self> {
         info!("Creating CPAL stream for device: {}", device.name);
 
+        #[cfg(target_os = "windows")]
+        if device_type == DeviceType::System {
+            return Self::create_wasapi_loopback(device, state);
+        }
+
         // Get the underlying cpal device and config
         let (cpal_device, config) = get_device_and_config(&device).await?;
 
         info!("Audio config - Sample rate: {}, Channels: {}, Format: {:?}",
               config.sample_rate(), config.channels(), config.sample_format());
 
-        // Create audio capture processor
+        Self::open_cpal_stream(device, state, device_type, &cpal_device, &config)
+    }
+
+    #[cfg(target_os = "windows")]
+    fn create_wasapi_loopback(
+        device: Arc<AudioDevice>,
+        state: Arc<RecordingState>,
+    ) -> Result<Self> {
+        use super::devices::platform::windows::{get_windows_render_device, try_loopback_configs};
+
+        anyhow::ensure!(
+            device.device_type == super::devices::DeviceType::Output,
+            "System audio requires a Windows playback endpoint"
+        );
+        let endpoint = get_windows_render_device(&device)?;
+        let id = endpoint.id().map_or_else(|_| "unavailable".to_string(), |id| id.to_string());
+        let native = match endpoint.default_output_config() {
+            Ok(config) => Some(config),
+            Err(error) => {
+                warn!("WASAPI loopback '{}', endpoint {id}: could not read mix format: {error}", device.name);
+                None
+            }
+        };
+        try_loopback_configs(
+            native,
+            || {
+                Ok(endpoint
+                    .supported_output_configs()?
+                    .map(|range| range.with_max_sample_rate())
+                    .collect())
+            },
+            |config, fallback| {
+                let format = format!(
+                    "'{}', endpoint {id}, {} Hz, {} channels, {:?}, {}",
+                    device.name,
+                    config.sample_rate(),
+                    config.channels(),
+                    config.sample_format(),
+                    if fallback { "fallback" } else { "native mix format" },
+                );
+                log::debug!("Trying WASAPI loopback: {format}");
+                let result = Self::open_cpal_stream(
+                    device.clone(),
+                    state.clone(),
+                    DeviceType::System,
+                    &endpoint,
+                    config,
+                )
+                .with_context(|| format!("WASAPI loopback rejected {format}"));
+                match &result {
+                    Ok(_) => info!("WASAPI loopback active: {format}"),
+                    Err(error) => log::debug!("{error:#}"),
+                }
+                result
+            },
+        )
+    }
+
+    fn open_cpal_stream(
+        device: Arc<AudioDevice>,
+        state: Arc<RecordingState>,
+        device_type: DeviceType,
+        cpal_device: &Device,
+        config: &SupportedStreamConfig,
+    ) -> Result<Self> {
+        // WASAPI validates the format when building the stream. Only initialize
+        // processing (including the resampler) after that succeeds.
+        let processor = Arc::new(OnceLock::new());
+        let stream = Self::build_stream(cpal_device, config, processor.clone())
+            .context("Could not initialize audio capture")?;
         let capture = AudioCapture::new(
             device.clone(),
             state.clone(),
@@ -122,11 +196,10 @@ impl AudioStream {
             device_type,
         );
 
-        // Build the appropriate stream based on sample format
-        let stream = Self::build_stream(&cpal_device, &config, capture.clone())?;
+        processor.set(capture).ok().expect("new stream processor already initialized");
 
         // Start the stream
-        stream.play()?;
+        stream.play().context("Could not start audio capture")?;
         info!("CPAL stream started for device: {}", device.name);
 
         Ok(Self {
@@ -216,7 +289,7 @@ impl AudioStream {
     fn build_stream(
         device: &Device,
         config: &SupportedStreamConfig,
-        capture: AudioCapture,
+        capture: Arc<OnceLock<AudioCapture>>,
     ) -> Result<Stream> {
         let stream_config: cpal::StreamConfig = (*config).into();
 
@@ -227,10 +300,14 @@ impl AudioStream {
             return Ok(device.build_input_stream(
                 stream_config,
                 move |data: &[f32], _: &cpal::InputCallbackInfo| {
-                    capture.process_audio_data(data);
+                    if let Some(capture) = capture.get() {
+                        capture.process_audio_data(data);
+                    }
                 },
                 move |err| {
-                    capture_clone.handle_stream_error(err);
+                    if let Some(capture) = capture_clone.get() {
+                        capture.handle_stream_error(err);
+                    }
                 },
                 None,
             )?);
@@ -239,7 +316,7 @@ impl AudioStream {
         fn build_converting<T>(
             device: &Device,
             config: cpal::StreamConfig,
-            capture: AudioCapture,
+            capture: Arc<OnceLock<AudioCapture>>,
         ) -> Result<Stream>
         where
             T: cpal::SizedSample,
@@ -251,12 +328,16 @@ impl AudioStream {
             Ok(device.build_input_stream(
                 config,
                 move |data: &[T], _: &cpal::InputCallbackInfo| {
-                    let f32_data: Vec<f32> =
-                        data.iter().map(|&s| f32::from_sample(s)).collect();
-                    capture.process_audio_data(&f32_data);
+                    if let Some(capture) = capture.get() {
+                        let f32_data: Vec<f32> =
+                            data.iter().map(|&s| f32::from_sample(s)).collect();
+                        capture.process_audio_data(&f32_data);
+                    }
                 },
                 move |err| {
-                    capture_clone.handle_stream_error(err);
+                    if let Some(capture) = capture_clone.get() {
+                        capture.handle_stream_error(err);
+                    }
                 },
                 None,
             )?)
@@ -357,7 +438,7 @@ impl AudioStreamManager {
                 }
                 Err(e) => {
                     error!("❌ Failed to create microphone stream: {}", e);
-                    return Err(e);
+                    return Err(e.context("Microphone could not start"));
                 }
             }
         } else {
@@ -374,8 +455,9 @@ impl AudioStreamManager {
                     info!("✅ System audio stream created with {:?} backend", backend);
                 }
                 Err(e) => {
-                    warn!("⚠️ Failed to create system audio stream: {}", e);
-                    // Don't fail if only system audio fails
+                    warn!("⚠️ Failed to create system audio stream: {e:#}");
+                    #[cfg(target_os = "windows")]
+                    return Err(e.context("SYSTEM_AUDIO_START_FAILED"));
                 }
             }
         } else {

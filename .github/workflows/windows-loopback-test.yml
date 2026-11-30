@@ -1,0 +1,61 @@
+name: Windows loopback test release
+
+on:
+  push:
+    branches:
+      - fix/windows-wasapi-loopback
+
+concurrency:
+  group: windows-loopback-test
+  cancel-in-progress: true
+
+jobs:
+  build:
+    if: github.repository == 'crudoyo/conversationaly'
+    permissions:
+      contents: write
+    uses: ./.github/workflows/build.yml
+    with:
+      platform: windows-latest
+      target: x86_64-pc-windows-msvc
+      build-args: --bundles nsis --config src-tauri/tauri.loopback-test.conf.json
+      asset-prefix: conversationaly-wasapi-test
+      upload-artifacts: true
+      test-windows-audio: true
+
+  publish:
+    needs: build
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v5
+        with:
+          name: conversationaly-wasapi-test-x86_64-pc-windows-msvc
+          path: installer
+      - name: Publish the Windows x64 pre-release
+        shell: pwsh
+        run: |
+          $package = Get-Content -Raw frontend/src-tauri/tauri.loopback-test.conf.json | ConvertFrom-Json
+          $tag = "v$($package.version)"
+          $installers = @(Get-ChildItem installer -Recurse -File -Filter '*_x64-setup.exe')
+          if ($installers.Count -ne 1) { throw "Expected one Windows x64 NSIS installer" }
+          $installer = $installers[0]
+          $checksum = Join-Path $installer.DirectoryName 'SHA256SUMS.txt'
+          $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $installer.FullName).Hash.ToLowerInvariant()
+          "${hash}  $($installer.Name)" | Set-Content -Encoding ascii -LiteralPath $checksum
+
+          $published = gh release view $tag --json isDraft,isPrerelease,targetCommitish 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            $release = $published | ConvertFrom-Json
+            if (!$release.isPrerelease -or $release.targetCommitish -ne $env:GITHUB_SHA) {
+              throw "Test tag already belongs to a different release or commit"
+            }
+            gh release upload $tag $installer.FullName $checksum --clobber
+          } else {
+            gh release create $tag $installer.FullName $checksum --target $env:GITHUB_SHA --prerelease --latest=false --title "Conversationaly $($package.version) – Windows-Audiotest" --notes-file docs/WINDOWS-LOOPBACK-TEST.md
+          }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

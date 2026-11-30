@@ -136,6 +136,10 @@ pub struct RecordingState {
     // drop input buffers.
     mic_rms_milli: AtomicU32,
     mic_frames: AtomicU64,
+    system_rms_milli: AtomicU32,
+    system_frames: AtomicU64,
+    mic_failed: AtomicBool,
+    system_failed: AtomicBool,
 }
 
 impl RecordingState {
@@ -159,6 +163,10 @@ impl RecordingState {
             total_pause_duration: Mutex::new(std::time::Duration::ZERO),
             mic_rms_milli: AtomicU32::new(0),
             mic_frames: AtomicU64::new(0),
+            system_rms_milli: AtomicU32::new(0),
+            system_frames: AtomicU64::new(0),
+            mic_failed: AtomicBool::new(false),
+            system_failed: AtomicBool::new(false),
         })
     }
 
@@ -175,6 +183,10 @@ impl RecordingState {
         // have counted a frame yet.
         self.mic_rms_milli.store(0, Ordering::Relaxed);
         self.mic_frames.store(0, Ordering::Relaxed);
+        self.system_rms_milli.store(0, Ordering::Relaxed);
+        self.system_frames.store(0, Ordering::Relaxed);
+        self.mic_failed.store(false, Ordering::Relaxed);
+        self.system_failed.store(false, Ordering::Relaxed);
         Ok(())
     }
 
@@ -257,13 +269,16 @@ impl RecordingState {
     ///
     /// Called from the realtime capture callback: one relaxed store, no lock,
     /// no allocation, no formatting.
-    pub fn set_mic_level(&self, rms: f32) {
+    pub fn set_source_level(&self, source: &DeviceType, rms: f32) {
         let milli = if rms.is_finite() {
             (rms.max(0.0) * 1000.0).min(u32::MAX as f32) as u32
         } else {
             0
         };
-        self.mic_rms_milli.store(milli, Ordering::Relaxed);
+        match source {
+            DeviceType::Microphone => &self.mic_rms_milli,
+            DeviceType::System => &self.system_rms_milli,
+        }.store(milli, Ordering::Relaxed);
     }
 
     /// Most recent microphone RMS, 0..1 of full scale.
@@ -273,8 +288,26 @@ impl RecordingState {
 
     /// Count frames the microphone actually delivered. Relaxed for the same
     /// reason as `set_mic_level`: this is the audio callback.
-    pub fn note_frames(&self, frames: u64) {
-        self.mic_frames.fetch_add(frames, Ordering::Relaxed);
+    pub fn note_frames(&self, source: &DeviceType, frames: u64) {
+        match source {
+            DeviceType::Microphone => &self.mic_frames,
+            DeviceType::System => &self.system_frames,
+        }.fetch_add(frames, Ordering::Relaxed);
+    }
+
+    pub fn system_level(&self) -> f32 {
+        self.system_rms_milli.load(Ordering::Relaxed) as f32 / 1000.0
+    }
+
+    pub fn system_frames(&self) -> u64 {
+        self.system_frames.load(Ordering::Relaxed)
+    }
+
+    pub fn source_failed(&self, source: &DeviceType) -> &AtomicBool {
+        match source {
+            DeviceType::Microphone => &self.mic_failed,
+            DeviceType::System => &self.system_failed,
+        }
     }
 
     /// Microphone frames delivered since this recording started. Zero means the

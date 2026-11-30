@@ -263,6 +263,7 @@ export function DeviceSelection({ selectedDevices, onDeviceChange, disabled = fa
             </SelectTrigger>
             <SelectContent>
               <SelectItem value="default">Default Microphone</SelectItem>
+              <SelectItem value="disabled">Off</SelectItem>
               {inputDevices.map((device) => (
                 <SelectItem
                   key={device.name}
@@ -332,6 +333,7 @@ export function DeviceSelection({ selectedDevices, onDeviceChange, disabled = fa
             </SelectTrigger>
             <SelectContent>
               <SelectItem value="default">Default System Audio</SelectItem>
+              <SelectItem value="disabled">Off</SelectItem>
               {outputDevices.map((device) => (
                 <SelectItem
                   key={device.name}

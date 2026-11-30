@@ -1,0 +1,9 @@
+{
+  "version": "1.4.2-wasapi.1",
+  "bundle": {
+    "createUpdaterArtifacts": false,
+    "windows": {
+      "signCommand": null
+    }
+  }
+}

@@ -634,7 +634,8 @@ jobs:
       - name: Test audio pipeline on Windows
         if: inputs.test-windows-audio
         shell: pwsh
-        run: cargo test --locked --release -p conversationaly --lib --features vulkan audio::
+        run: |
+          cargo test --locked --release -p conversationaly --lib --features vulkan audio::
 
       - name: Upload artifacts (macOS)
         if: inputs.upload-artifacts && contains(inputs.platform, 'macos')

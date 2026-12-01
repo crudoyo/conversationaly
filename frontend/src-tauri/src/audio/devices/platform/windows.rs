@@ -1,4 +1,4 @@
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 use cpal::traits::{DeviceTrait, HostTrait};
 use log::{debug, info, warn};
 
@@ -93,8 +93,69 @@ pub fn configure_windows_audio(host: &cpal::Host) -> Result<Vec<AudioDevice>> {
     Ok(devices)
 }
 
+/// Resolve a render endpoint. Keep saved names compatible with the device picker.
+pub(crate) fn get_windows_render_device(audio_device: &AudioDevice) -> Result<cpal::Device> {
+    let host = cpal::host_from_id(cpal::HostId::Wasapi)
+        .context("Failed to create WASAPI host")?;
+    let name = audio_device.name.trim_end_matches(" (output)");
+    host.output_devices()?
+        .find(|device| device_name(device).is_ok_and(|candidate| candidate == name))
+        .ok_or_else(|| anyhow!("Windows playback endpoint is unavailable: {name}"))
+}
+
+/// Try the native mix format before querying the playback formats. The actual
+/// shared-mode capture attempt is authoritative for every fallback format.
+pub(crate) fn try_loopback_configs<T>(
+    native: Option<cpal::SupportedStreamConfig>,
+    alternatives: impl FnOnce() -> Result<Vec<cpal::SupportedStreamConfig>>,
+    mut open: impl FnMut(&cpal::SupportedStreamConfig, bool) -> Result<T>,
+) -> Result<T> {
+    let mut last_error = anyhow!("No loopback configurations available");
+    if let Some(config) = &native {
+        match open(config, false) {
+            Ok(stream) => return Ok(stream),
+            Err(error) => last_error = error,
+        }
+    }
+
+    let mut configs = alternatives().with_context(|| {
+        format!("Failed to enumerate playback formats after loopback attempt: {last_error:#}")
+    })?;
+    let rate = native.as_ref().map_or(48000, |config| config.sample_rate());
+    let channels = native.as_ref().map_or(2, |config| config.channels());
+    configs.sort_by_key(|config| {
+        (
+            config.channels().abs_diff(channels),
+            config.sample_rate().abs_diff(rate),
+            config.sample_format() != cpal::SampleFormat::F32,
+        )
+    });
+
+    let key = |config: &cpal::SupportedStreamConfig| {
+        (config.channels(), config.sample_rate(), config.sample_format())
+    };
+    let mut attempted = std::collections::HashSet::new();
+    if let Some(config) = &native {
+        attempted.insert(key(config));
+    }
+    for config in configs {
+        if attempted.insert(key(&config)) {
+            match open(&config, true) {
+                Ok(stream) => return Ok(stream),
+                Err(error) => last_error = error,
+            }
+        }
+    }
+    Err(last_error)
+}
+
 /// Get Windows device and configuration using WASAPI
 pub fn get_windows_device(audio_device: &AudioDevice) -> Result<(cpal::Device, cpal::SupportedStreamConfig)> {
+    if audio_device.device_type == DeviceType::Output {
+        let device = get_windows_render_device(audio_device)?;
+        let config = device.default_output_config().context("Could not read the WASAPI mix format")?;
+        return Ok((device, config));
+    }
     let wasapi_host = cpal::host_from_id(cpal::HostId::Wasapi)
         .map_err(|e| anyhow!("Failed to create WASAPI host: {}", e))?;
 
@@ -184,74 +245,62 @@ pub fn get_windows_device(audio_device: &AudioDevice) -> Result<(cpal::Device, c
                 }
             }
         }
-        DeviceType::Output => {
-            for device in wasapi_host.output_devices()? {
-                if let Ok(name) = device_name(&device) {
-                    info!("Checking output device: {}", name);
-                    // Check if the device name contains our base name
-                    if name == base_name || name.contains(base_name) {
-                        // info!("Found matching output device: {}", name);
-
-                        // For output devices, we want to use them in loopback mode
-                        if let Ok(supported_configs) = device.supported_output_configs() {
-                            let configs: Vec<_> = supported_configs.collect();
-                            if configs.is_empty() {
-                                warn!("No supported output configurations found for device: {}", name);
-                            } else {
-                                // info!("Found {} supported output configurations", configs.len());
-
-                                // Try to find a config that supports f32 format with 2 channels (stereo)
-                                for config in &configs {
-                                    if config.sample_format() == cpal::SampleFormat::F32 && config.channels() == 2 {
-                                        let config = config.with_max_sample_rate();
-                                        info!("Using stereo F32 output config: {:?}", config);
-                                        return Ok((device, config));
-                                    }
-                                }
-
-                                // Then try any F32 format
-                                for config in &configs {
-                                    if config.sample_format() == cpal::SampleFormat::F32 {
-                                        let config = config.with_max_sample_rate();
-                                        // info!("Using F32 output config: {:?}", config);
-                                        return Ok((device, config));
-                                    }
-                                }
-
-                                // Finally, use the first available config
-                                let config = configs[0].with_max_sample_rate();
-                                // info!("Using fallback output config: {:?}", config);
-                                return Ok((device, config));
-                            }
-                        } else {
-                            warn!("Could not enumerate supported configurations for device: {}", name);
-                        }
-
-                        // If we couldn't get supported configs, try default
-                        if let Ok(default_config) = device.default_output_config() {
-                            // info!("Using default output config: {:?}", default_config);
-                            return Ok((device, default_config));
-                        }
-                    }
-                }
-            }
-
-            // If we didn't find a matching device, try the default output device as fallback
-            info!("No matching output device found, trying default output device");
-            if let Some(default_device) = wasapi_host.default_output_device() {
-                if let Ok(name) = device_name(&default_device) {
-                    info!("Using default output device: {}", name);
-                    if let Ok(config) = default_device.default_output_config() {
-                        return Ok((default_device, config));
-                    } else if let Ok(supported_configs) = default_device.supported_output_configs() {
-                        if let Some(config) = supported_configs.into_iter().next() {
-                            return Ok((default_device, config.with_max_sample_rate()));
-                        }
-                    }
-                }
-            }
-        }
+        DeviceType::Output => unreachable!(),
     }
 
     Err(anyhow!("Device not found or no compatible configuration available: {}", audio_device.name))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cpal::{SampleFormat, SupportedBufferSize, SupportedStreamConfig};
+
+    fn config(rate: u32, channels: u16, format: SampleFormat) -> SupportedStreamConfig {
+        SupportedStreamConfig::new(channels, rate, SupportedBufferSize::Unknown, format)
+    }
+
+    #[test]
+    fn wasapi_loopback_prefers_native_even_for_mono_headset() {
+        let native = config(16000, 1, SampleFormat::I16);
+        let selected = try_loopback_configs(
+            Some(native),
+            || panic!("native success should not enumerate playback formats"),
+            |candidate, fallback| {
+                assert!(!fallback);
+                Ok(*candidate)
+            },
+        )
+        .unwrap();
+        assert_eq!(selected, native);
+    }
+
+    #[test]
+    fn wasapi_loopback_retries_formats_after_capture_rejects_native() {
+        let native = config(48000, 2, SampleFormat::F32);
+        let alternative = config(48000, 2, SampleFormat::I16);
+        let mut attempts = Vec::new();
+        let selected = try_loopback_configs(
+            Some(native),
+            || Ok(vec![config(8000, 2, SampleFormat::F32), native, alternative]),
+            |candidate, fallback| {
+                attempts.push((*candidate, fallback));
+                anyhow::ensure!(fallback, "shared-mode capture rejected native format");
+                Ok(*candidate)
+            },
+        )
+        .unwrap();
+        assert_eq!(attempts, vec![(native, false), (alternative, true)]);
+        assert_eq!(selected, alternative);
+    }
+
+    #[test]
+    fn wasapi_loopback_rejects_an_unavailable_endpoint() {
+        let result = try_loopback_configs::<()>(
+            None,
+            || Err(anyhow!("endpoint disconnected")),
+            |_, _| panic!("no configuration can be attempted"),
+        );
+        assert!(format!("{:#}", result.unwrap_err()).contains("endpoint disconnected"));
+    }
 }

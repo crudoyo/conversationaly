@@ -73,6 +73,12 @@ pub struct MicLevel {
     /// Whether the microphone has delivered a single frame this recording.
     /// False for the whole meeting means the device opened and gave us nothing.
     pub armed: bool,
+    pub mic_open: bool,
+    pub mic_failed: bool,
+    pub system_rms: f32,
+    pub system_armed: bool,
+    pub system_open: bool,
+    pub system_failed: bool,
 }
 
 // ============================================================================
@@ -103,6 +109,9 @@ fn spawn_mic_level_emitter<R: Runtime>(
         // a meter that catches up in a burst is worse than one that skips.
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
+        use super::recording_state::DeviceType;
+        let mut last_mic_frames = 0;
+        let mut last_system_frames = 0;
         loop {
             ticker.tick().await;
             // Backstop for any teardown path that forgets to abort this task:
@@ -110,13 +119,24 @@ fn spawn_mic_level_emitter<R: Runtime>(
             if !IS_RECORDING.load(Ordering::SeqCst) {
                 break;
             }
+            let mic_frames = state.frames_captured();
+            let system_frames = state.system_frames();
+            let paused = state.is_paused();
             let _ = app.emit(
                 "mic-level",
                 MicLevel {
-                    rms: state.mic_level(),
-                    armed: state.frames_captured() > 0,
+                    rms: if paused || mic_frames == last_mic_frames { 0.0 } else { state.mic_level() },
+                    armed: mic_frames > 0,
+                    mic_open: state.get_microphone_device().is_some(),
+                    mic_failed: state.source_failed(&DeviceType::Microphone).load(Ordering::Relaxed),
+                    system_rms: if paused || system_frames == last_system_frames { 0.0 } else { state.system_level() },
+                    system_armed: system_frames > 0,
+                    system_open: state.get_system_device().is_some(),
+                    system_failed: state.source_failed(&DeviceType::System).load(Ordering::Relaxed),
                 },
             );
+            last_mic_frames = mic_frames;
+            last_system_frames = system_frames;
         }
     })
 }
@@ -135,6 +155,12 @@ fn stop_mic_level_emitter<R: Runtime>(app: &AppHandle<R>) {
         MicLevel {
             rms: 0.0,
             armed: false,
+            mic_open: false,
+            mic_failed: false,
+            system_rms: 0.0,
+            system_armed: false,
+            system_open: false,
+            system_failed: false,
         },
     );
 }
@@ -270,6 +296,7 @@ pub async fn start_recording_with_meeting_name<R: Runtime>(
     // MICROPHONE DEVICE RESOLUTION: Preference → Default → Error
     // ============================================================================
     let microphone_device = match preferred_mic_name {
+        Some(ref name) if name == "disabled" => None,
         Some(pref_name) => {
             info!("🎤 Attempting to use preferred microphone: '{}'", pref_name);
             match parse_audio_device(&pref_name) {
@@ -315,6 +342,7 @@ pub async fn start_recording_with_meeting_name<R: Runtime>(
     // SYSTEM AUDIO DEVICE RESOLUTION: Preference → Default → None (optional)
     // ============================================================================
     let system_device = match preferred_system_name {
+        Some(ref name) if name == "disabled" => None,
         Some(pref_name) => {
             info!("🔊 Attempting to use preferred system audio: '{}'", pref_name);
             match parse_audio_device(&pref_name) {
@@ -376,7 +404,7 @@ pub async fn start_recording_with_meeting_name<R: Runtime>(
     let transcription_receiver = manager
         .start_recording(microphone_device, system_device, auto_save)
         .await
-        .map_err(|e| fail_start(&app, format!("Failed to start recording: {}", e)))?;
+        .map_err(|e| fail_start(&app, format!("Failed to start recording: {e:#}")))?;
     let capture_timings = manager.start_timings();
     // Taken before the manager moves into the global, so the emitter never has
     // to lock RECORDING_MANAGER to read a level.
@@ -522,21 +550,31 @@ pub async fn start_recording_with_devices_and_meeting<R: Runtime>(
     }
     info!("✅ Transcription model check passed");
 
-    // Parse devices
-    let mic_device = if let Some(ref name) = mic_device_name {
-        Some(Arc::new(parse_audio_device(name).map_err(|e| {
-            fail_start(&app, format!("Invalid microphone device '{}': {}", name, e))
-        })?))
-    } else {
-        None
+    let mic_device = match mic_device_name.as_deref() {
+        None | Some("disabled") => None,
+        Some("default") => Some(Arc::new(default_input_device().map_err(|error| {
+            fail_start(&app, format!("Microphone could not start: {error:#}"))
+        })?)),
+        Some(name) => Some(Arc::new(parse_audio_device(name).map_err(|error| {
+            fail_start(&app, format!("Invalid microphone device '{name}': {error:#}"))
+        })?)),
     };
 
-    let system_device = if let Some(ref name) = system_device_name {
-        Some(Arc::new(parse_audio_device(name).map_err(|e| {
-            fail_start(&app, format!("Invalid system device '{}': {}", name, e))
-        })?))
-    } else {
-        None
+    let system_device = match system_device_name.as_deref() {
+        None | Some("disabled") => None,
+        Some("default") => match default_output_device() {
+            Ok(device) => Some(Arc::new(device)),
+            #[cfg(target_os = "windows")]
+            Err(error) => return Err(fail_start(&app, format!("SYSTEM_AUDIO_START_FAILED: {error:#}"))),
+            #[cfg(not(target_os = "windows"))]
+            Err(error) => {
+                warn!("Default system audio could not start: {error:#}");
+                None
+            }
+        },
+        Some(name) => Some(Arc::new(parse_audio_device(name).map_err(|error| {
+            fail_start(&app, format!("Invalid system audio device '{name}': {error:#}"))
+        })?)),
     };
 
     // Async-first approach for custom devices - no more blocking operations!
@@ -577,7 +615,7 @@ pub async fn start_recording_with_devices_and_meeting<R: Runtime>(
     let transcription_receiver = manager
         .start_recording(mic_device, system_device, auto_save)
         .await
-        .map_err(|e| fail_start(&app, format!("Failed to start recording: {}", e)))?;
+        .map_err(|e| fail_start(&app, format!("Failed to start recording: {e:#}")))?;
     let capture_timings = manager.start_timings();
     // Taken before the manager moves into the global, so the emitter never has
     // to lock RECORDING_MANAGER to read a level.
@@ -1069,7 +1107,8 @@ pub async fn get_recording_state() -> serde_json::Value {
             // Zero while the elapsed timer is already ticking means the
             // microphone opened and has delivered nothing. The UI turns this
             // into "Waiting for audio" rather than a confident "Listening".
-            "mic_frames": manager.get_state().frames_captured()
+            "mic_frames": manager.get_state().frames_captured(),
+            "system_frames": manager.get_state().system_frames()
         })
     } else {
         serde_json::json!({
@@ -1080,7 +1119,8 @@ pub async fn get_recording_state() -> serde_json::Value {
             "active_duration": null,
             "total_pause_duration": 0.0,
             "current_pause_duration": null,
-            "mic_frames": 0
+            "mic_frames": 0,
+            "system_frames": 0
         })
     }
 }

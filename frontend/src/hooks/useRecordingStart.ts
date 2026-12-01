@@ -196,6 +196,33 @@ export function useRecordingStart(
     setStatus(RecordingStatus.IDLE);
   }, [checkIfModelDownloading, showModal, setStatus]);
 
+  const startCapture = useCallback(async (title: string) => {
+    const mic = selectedDevices?.micDevice ?? null;
+    const system = selectedDevices?.systemDevice ?? null;
+    try {
+      await recordingService.startRecordingWithDevices(mic, system, title);
+      return true;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      const failure = message.match(/^(?:Failed to start recording: )?SYSTEM_AUDIO_START_FAILED: ([\s\S]+)$/);
+      if (!failure) throw error;
+
+      const detail = failure[1];
+      if (mic === 'disabled') {
+        toast.error('System audio could not start', { description: detail });
+        setStatus(RecordingStatus.ERROR, 'System audio could not start');
+        return false;
+      }
+      if (!window.confirm(`System audio could not start.\n\n${detail}\n\nStart a microphone-only recording?`)) {
+        setStatus(RecordingStatus.IDLE);
+        return false;
+      }
+
+      await recordingService.startRecordingWithDevices(mic, 'disabled', title);
+      return true;
+    }
+  }, [selectedDevices, setStatus]);
+
   // Handle manual recording start (from button click)
   const handleRecordingStart = useCallback(async () => {
     // First statement: claim the start before the first await, so a double
@@ -225,11 +252,7 @@ export function useRecordingStart(
 
       // Start the actual backend recording
       console.log('Starting backend recording with meeting:', randomTitle);
-      await recordingService.startRecordingWithDevices(
-        selectedDevices?.micDevice || null,
-        selectedDevices?.systemDevice || null,
-        randomTitle
-      );
+      if (!await startCapture(randomTitle)) return;
       console.log('Backend recording started successfully');
 
       // Update state after successful backend start
@@ -252,7 +275,7 @@ export function useRecordingStart(
       // has to land here, or the record button stays disabled forever.
       endStart();
     }
-  }, [generateMeetingTitle, setMeetingTitle, setIsRecording, clearTranscripts, setIsMeetingActive, checkParakeetReady, reportModelNotReady, selectedDevices, setStatus, beginStart, endStart]);
+  }, [generateMeetingTitle, setMeetingTitle, setIsRecording, clearTranscripts, setIsMeetingActive, checkParakeetReady, reportModelNotReady, startCapture, setStatus, beginStart, endStart]);
 
   // Check for autoStartRecording flag and start recording automatically
   useEffect(() => {
@@ -284,12 +307,7 @@ export function useRecordingStart(
         setStatus(RecordingStatus.STARTING, 'Initializing recording...');
 
         console.log('Auto-starting backend recording with meeting:', generatedMeetingTitle);
-        const result = await recordingService.startRecordingWithDevices(
-          selectedDevices?.micDevice || null,
-          selectedDevices?.systemDevice || null,
-          generatedMeetingTitle
-        );
-        console.log('Auto-start backend recording result:', result);
+        if (!await startCapture(generatedMeetingTitle)) return;
 
         // Update UI state after successful backend start
         // Note: RECORDING status will be set by RecordingStateContext event listener
@@ -312,7 +330,7 @@ export function useRecordingStart(
     checkAutoStartRecording();
   }, [
     isRecording,
-    selectedDevices,
+    startCapture,
     generateMeetingTitle,
     setMeetingTitle,
     setIsRecording,
@@ -355,12 +373,7 @@ export function useRecordingStart(
         setStatus(RecordingStatus.STARTING, 'Initializing recording...');
 
         console.log('Starting backend recording with meeting:', generatedMeetingTitle);
-        const result = await recordingService.startRecordingWithDevices(
-          selectedDevices?.micDevice || null,
-          selectedDevices?.systemDevice || null,
-          generatedMeetingTitle
-        );
-        console.log('Backend recording result:', result);
+        if (!await startCapture(generatedMeetingTitle)) return;
 
         // Update UI state after successful backend start
         // Note: RECORDING status will be set by RecordingStateContext event listener
@@ -387,7 +400,7 @@ export function useRecordingStart(
     };
   }, [
     isRecording,
-    selectedDevices,
+    startCapture,
     generateMeetingTitle,
     setMeetingTitle,
     setIsRecording,

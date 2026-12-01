@@ -55,12 +55,14 @@ interface RecordingState {
  */
 type BackendRecordingState = Awaited<ReturnType<typeof recordingService.getRecordingState>> & {
   mic_frames?: number;
+  system_frames?: number;
 };
 
 /** Payload of the backend's 100ms `mic-level` event. */
 interface MicLevelPayload {
   rms: number;
   armed: boolean;
+  system_armed: boolean;
 }
 
 interface RecordingStateContextType extends RecordingState {
@@ -125,7 +127,7 @@ export function RecordingStateProvider({ children }: { children: React.ReactNode
         activeDuration: backendState.active_duration,
         // A reload mid-meeting has to land on the truth too, not on "Waiting
         // for audio" for a recording that has been capturing for forty minutes.
-        captureArmed: (backendState.mic_frames ?? 0) > 0,
+        captureArmed: (backendState.mic_frames ?? 0) > 0 || (backendState.system_frames ?? 0) > 0,
       }));
 
       console.log('[RecordingStateContext] Synced with backend:', backendState);
@@ -197,7 +199,7 @@ export function RecordingStateProvider({ children }: { children: React.ReactNode
         // every tick: returning `prev` unchanged makes React bail out, leaving
         // exactly one render, at the moment the mic first delivers.
         const unlistenMicLevel = await listen<MicLevelPayload>('mic-level', (event) => {
-          if (!event.payload.armed) return;
+          if (!event.payload.armed && !event.payload.system_armed) return;
           setState(prev => (prev.captureArmed ? prev : { ...prev, captureArmed: true }));
         });
         unsubscribers.push(unlistenMicLevel);

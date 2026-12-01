@@ -19,7 +19,14 @@ interface MicLevelPayload {
   rms: number;
   /** Whether the microphone has delivered a single frame this recording. */
   armed: boolean;
+  mic_open: boolean;
+  mic_failed: boolean;
+  system_rms: number;
+  system_open: boolean;
+  system_failed: boolean;
 }
+
+const EMPTY_SOURCE_LEVEL = { rms: 0, peak: 0, open: false, failed: false };
 
 /**
  * How fast the peak-hold falls back toward the live level, per 100ms tick.
@@ -95,7 +102,8 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
    * disconnected headset, an OS input switch, or another app taking the device
    * — the bar does not.
    */
-  const [micLevel, setMicLevel] = useState({ rms: 0, peak: 0 });
+  const [micLevel, setMicLevel] = useState(EMPTY_SOURCE_LEVEL);
+  const [systemLevel, setSystemLevel] = useState(EMPTY_SOURCE_LEVEL);
 
   useEffect(() => {
     const checkTauri = async () => {
@@ -277,11 +285,15 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
     let cancelled = false;
 
     listen<MicLevelPayload>('mic-level', (event) => {
-      const rms = event.payload.rms;
-      // Peak-hold rises instantly and falls slowly, so a short word still
-      // leaves a readable mark. Backend parks the level at 0 on stop, and the
-      // decay carries the held peak down with it.
-      setMicLevel(prev => ({ rms, peak: Math.max(rms, prev.peak * PEAK_DECAY) }));
+      const { rms, mic_open, mic_failed, system_rms, system_open, system_failed } = event.payload;
+      setMicLevel(prev => ({
+        rms, open: mic_open, failed: mic_failed,
+        peak: mic_open ? Math.max(rms, prev.peak * PEAK_DECAY) : 0,
+      }));
+      setSystemLevel(prev => ({
+        rms: system_rms, open: system_open, failed: system_failed,
+        peak: system_open ? Math.max(system_rms, prev.peak * PEAK_DECAY) : 0,
+      }));
     }).then(fn => {
       if (cancelled) {
         fn();
@@ -525,20 +537,30 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
             {/* State in three channels at once: shape, word, advancing timer. */}
             <LiveIndicator />
 
-            {/* The fourth channel, and the only one that stops when capture
-                does. The three above keep running through a disconnected
-                headset. Motion here is data, not decoration, so it is not
-                suppressed under prefers-reduced-motion — and the component
-                prints the number beside the bar for anyone the motion does not
-                reach. */}
-            <AudioLevelMeter
-              rmsLevel={micLevel.rms}
-              peakLevel={micLevel.peak}
-              isActive={micLevel.rms > 0.002}
-              deviceName={selectedDevices?.micDevice || 'Microphone'}
-              size="small"
-              className="ml-2.5 w-32 pr-2"
-            />
+            <div className="ml-2 grid w-36 gap-1 px-1.5 py-0.5">
+              {([
+                ['Microphone', micLevel],
+                ['System audio', systemLevel],
+              ] as const).map(([label, level]) => {
+                const active = level.open && !level.failed && !isPaused && level.rms > 0.002;
+                const status = level.failed ? 'Unavailable' : !level.open ? 'Off' : isPaused ? 'Paused' : active ? 'Signal' : 'Quiet';
+                return (
+                  <div key={label}>
+                    <div className="flex justify-between gap-1 text-2xs text-ink-muted">
+                      <span>{label}</span>
+                      <span className={level.failed ? 'text-danger-ink' : undefined}>{status}</span>
+                    </div>
+                    <AudioLevelMeter
+                      rmsLevel={active ? level.rms : 0}
+                      peakLevel={level.open && !level.failed && !isPaused ? level.peak : 0}
+                      isActive={active}
+                      deviceName={label}
+                      size="small"
+                    />
+                  </div>
+                );
+              })}
+            </div>
           </>
         )}
       </div>

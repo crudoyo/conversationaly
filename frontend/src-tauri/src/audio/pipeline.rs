@@ -589,8 +589,9 @@ impl AudioCapture {
         // of "Waiting for audio". Microphone only — a mic that opened and
         // delivers nothing is the failure being watched for, and system audio
         // arriving would otherwise mask it.
-        if matches!(self.device_type, DeviceType::Microphone) {
-            self.state.note_frames(frames);
+        if frames > 0 {
+            self.state.note_frames(&self.device_type, frames);
+            self.state.source_failed(&self.device_type).store(false, Relaxed);
         }
         self.callbacks.fetch_add(1, Relaxed);
 
@@ -628,17 +629,11 @@ impl AudioCapture {
         //
         // One relaxed store per callback and no branch on chunk count: this is
         // the hot audio callback, so no lock, no allocation, no logging.
-        if matches!(self.device_type, DeviceType::Microphone) {
-            if self.state.is_paused() {
-                // `send_audio_chunk` discards everything that arrives while
-                // paused, so a bar still tracking the room here would be
-                // claiming capture that is not happening.
-                self.state.set_mic_level(0.0);
-            } else if !mono_data.is_empty() {
-                let sum_sq: f32 = mono_data.iter().map(|&x| x * x).sum();
-                self.state
-                    .set_mic_level((sum_sq / mono_data.len() as f32).sqrt());
-            }
+        if self.state.is_paused() {
+            self.state.set_source_level(&self.device_type, 0.0);
+        } else if !mono_data.is_empty() {
+            let sum_sq: f32 = mono_data.iter().map(|&x| x * x).sum();
+            self.state.set_source_level(&self.device_type, (sum_sq / mono_data.len() as f32).sqrt());
         }
 
         // CRITICAL FIX: Resample to 48kHz if device uses different sample rate
@@ -928,6 +923,7 @@ impl AudioCapture {
         };
 
         error!("Audio stream error for {}: {}", self.device.name, error);
+        self.state.source_failed(&self.device_type).store(true, std::sync::atomic::Ordering::Relaxed);
         self.state.report_error(audio_error);
     }
 }
@@ -1206,7 +1202,10 @@ impl AudioPipelineManager {
     /// Start the audio pipeline with device information for adaptive buffering
     pub fn start(
         &mut self,
-        state: Arc<RecordingState>,
+        (audio_sender, audio_receiver): (
+            mpsc::UnboundedSender<AudioChunk>,
+            mpsc::UnboundedReceiver<AudioChunk>,
+        ),
         transcription_sender: mpsc::UnboundedSender<AudioChunk>,
         target_chunk_duration_ms: u32,
         sample_rate: u32,
@@ -1220,12 +1219,6 @@ impl AudioPipelineManager {
         info!("🎙️ Starting pipeline with device info:");
         info!("   Microphone: '{}' ({:?})", mic_device_name, mic_device_kind);
         info!("   System Audio: '{}' ({:?})", system_device_name, system_device_kind);
-
-        // Create audio processing channel
-        let (audio_sender, audio_receiver) = mpsc::unbounded_channel::<AudioChunk>();
-
-        // Set sender in state for audio captures to use
-        state.set_audio_sender(audio_sender.clone());
 
         // Create and start pipeline with device information for adaptive mixing
         let mut pipeline = AudioPipeline::new(
@@ -1334,6 +1327,72 @@ impl Default for AudioPipelineManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn both_sources_reach_transcription_and_mp4() {
+        use super::super::{
+            device_detection::InputDeviceKind, ffmpeg::find_ffmpeg_path,
+            incremental_saver::IncrementalAudioSaver,
+        };
+
+        const RATE: u32 = 48000;
+        let tone = |frequency: f32| {
+            (0..RATE)
+                .map(|frame| 0.12 * (std::f32::consts::TAU * frequency * frame as f32 / RATE as f32).sin())
+                .collect::<Vec<_>>()
+        };
+        let measure = |samples: &[f32], rate: u32, frequency: f32| {
+            let (sine, cosine) = samples.iter().enumerate().fold((0.0, 0.0), |(s, c), (frame, sample)| {
+                let phase = std::f32::consts::TAU * frequency * frame as f32 / rate as f32;
+                (s + sample * phase.sin(), c + sample * phase.cos())
+            });
+            2.0 * sine.hypot(cosine) / samples.len() as f32
+        };
+        let (_raw, input) = mpsc::unbounded_channel();
+        let (transcription, mut transcript_samples) = mpsc::unbounded_channel();
+        let (recording, mut recording_samples) = mpsc::unbounded_channel();
+        let mut pipeline = AudioPipeline::new(
+            input, transcription, 0, RATE, "mic".into(), InputDeviceKind::Unknown,
+            "system".into(), InputDeviceKind::Unknown,
+        );
+        pipeline.recording_sender_for_mixed = Some(recording);
+        let mic = tone(440.0);
+        let system = tone(880.0);
+        let mut transcription_dead = false;
+        for (mic, system) in mic.chunks(4800).zip(system.chunks(4800)) {
+            pipeline.forward_mixed(mic, system, &mut transcription_dead);
+        }
+
+        let mut live = Vec::new();
+        while let Ok(chunk) = transcript_samples.try_recv() {
+            assert_eq!(chunk.sample_rate, 16000);
+            live.extend(chunk.data);
+        }
+        for frequency in [440.0, 880.0] {
+            assert!(measure(&live, 16000, frequency) > 0.01, "Missing {frequency} Hz in live input");
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::create_dir(directory.path().join(".checkpoints")).unwrap();
+        let mut saver = IncrementalAudioSaver::new(directory.path().to_path_buf(), RATE).unwrap();
+        while let Ok(chunk) = recording_samples.try_recv() {
+            saver.add_chunk(chunk).unwrap();
+        }
+        let saved = saver.finalize().await.unwrap();
+        let decoded = std::process::Command::new(find_ffmpeg_path().expect("FFmpeg is required"))
+            .args(["-v", "error", "-i"])
+            .arg(saved)
+            .args(["-f", "f32le", "-ac", "1", "-ar", "48000", "pipe:1"])
+            .output()
+            .unwrap();
+        assert!(decoded.status.success(), "{}", String::from_utf8_lossy(&decoded.stderr));
+        let samples: Vec<_> = decoded.stdout.chunks_exact(4)
+            .map(|bytes| f32::from_le_bytes(bytes.try_into().unwrap()))
+            .collect();
+        for frequency in [440.0, 880.0] {
+            assert!(measure(&samples, RATE, frequency) > 0.01, "Missing {frequency} Hz in MP4");
+        }
+    }
 
     /// The dismembered-recording bug: system audio delivering faster than the
     /// mic used to emit a window per system-window and zero-fill the mic to
